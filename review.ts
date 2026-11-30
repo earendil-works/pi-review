@@ -133,7 +133,7 @@ type ReviewTarget =
 	| { type: "uncommitted" }
 	| { type: "baseBranch"; branch: string }
 	| { type: "commit"; sha: string; title?: string }
-	| { type: "pullRequest"; prNumber: number; baseBranch: string; title: string }
+	| { type: "pullRequest"; prNumber: number; url: string; baseBranch: string; baseOid: string; title: string }
 	| { type: "folder"; paths: string[] };
 
 // Prompts (adapted from Codex)
@@ -152,10 +152,10 @@ const COMMIT_PROMPT_WITH_TITLE =
 const COMMIT_PROMPT = "Review the code changes introduced by commit {sha}. Provide prioritized, actionable findings.";
 
 const PULL_REQUEST_PROMPT =
-	'Review pull request #{prNumber} ("{title}") against the base branch \'{baseBranch}\'. The merge base commit for this comparison is {mergeBaseSha}. Run `git diff {mergeBaseSha}` to inspect the changes that would be merged. Provide prioritized, actionable findings.';
+	'Review pull request {url} ("{title}") against the base branch \'{baseBranch}\'. The merge base commit for this comparison is {mergeBaseSha}. Run `git diff {mergeBaseSha}` to inspect the changes that would be merged. Provide prioritized, actionable findings.';
 
 const PULL_REQUEST_PROMPT_FALLBACK =
-	'Review pull request #{prNumber} ("{title}") against the base branch \'{baseBranch}\'. Start by finding the merge base between the current branch and {baseBranch} (e.g., `git merge-base HEAD {baseBranch}`), then run `git diff` against that SHA to see the changes that would be merged. Provide prioritized, actionable findings.';
+	'Review pull request {url} ("{title}") against the base branch \'{baseBranch}\'. Run `gh pr diff {url}` to inspect the changes in this pull request. Provide prioritized, actionable findings.';
 
 const FOLDER_REVIEW_PROMPT =
 	"Review the code in the following paths: {paths}. This is a snapshot review (not a diff). Read the files directly in these paths and provide prioritized, actionable findings.";
@@ -392,35 +392,23 @@ async function hasPendingChanges(pi: ExtensionAPI): Promise<boolean> {
 }
 
 /**
- * Parse a PR reference (URL or number) and return the PR number
+ * Keep the repository when a PR URL is supplied to gh.
  */
-function parsePrReference(ref: string): number | null {
+function parsePrReference(ref: string): string | null {
 	const trimmed = ref.trim();
-
-	// Try as a number first
-	const num = parseInt(trimmed, 10);
-	if (!isNaN(num) && num > 0) {
-		return num;
-	}
-
-	// Try to extract from GitHub URL
-	// Formats: https://github.com/owner/repo/pull/123
-	//          github.com/owner/repo/pull/123
-	const urlMatch = trimmed.match(/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)/);
-	if (urlMatch) {
-		return parseInt(urlMatch[1], 10);
-	}
-
-	return null;
+	const number = trimmed.match(/^#?(0*[1-9]\d*)$/);
+	if (number) return number[1];
+	const url = trimmed.match(/^(?:https?:\/\/)?(github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*)(?:[/?#].*)?$/i);
+	return url ? `https://${url[1]}` : null;
 }
 
 /**
  * Get PR information from GitHub CLI
  */
-async function getPrInfo(pi: ExtensionAPI, prNumber: number): Promise<{ baseBranch: string; title: string; headBranch: string } | null> {
+async function getPrInfo(pi: ExtensionAPI, reference: string): Promise<{ prNumber: number; url: string; baseBranch: string; baseOid: string; title: string; headBranch: string } | null> {
 	const { stdout, code } = await pi.exec("gh", [
-		"pr", "view", String(prNumber),
-		"--json", "baseRefName,title,headRefName",
+		"pr", "view", reference,
+		"--json", "number,url,baseRefName,baseRefOid,title,headRefName",
 	]);
 
 	if (code !== 0) return null;
@@ -428,7 +416,10 @@ async function getPrInfo(pi: ExtensionAPI, prNumber: number): Promise<{ baseBran
 	try {
 		const data = JSON.parse(stdout);
 		return {
+			prNumber: data.number,
+			url: data.url,
 			baseBranch: data.baseRefName,
+			baseOid: data.baseRefOid,
 			title: data.title,
 			headBranch: data.headRefName,
 		};
@@ -440,8 +431,8 @@ async function getPrInfo(pi: ExtensionAPI, prNumber: number): Promise<{ baseBran
 /**
  * Checkout a PR using GitHub CLI
  */
-async function checkoutPr(pi: ExtensionAPI, prNumber: number): Promise<{ success: boolean; error?: string }> {
-	const { stdout, stderr, code } = await pi.exec("gh", ["pr", "checkout", String(prNumber)]);
+async function checkoutPr(pi: ExtensionAPI, url: string): Promise<{ success: boolean; error?: string }> {
+	const { stdout, stderr, code } = await pi.exec("gh", ["pr", "checkout", url]);
 
 	if (code !== 0) {
 		return { success: false, error: stderr || stdout || "Failed to checkout PR" };
@@ -505,18 +496,13 @@ async function buildReviewPrompt(
 			return COMMIT_PROMPT.replace("{sha}", target.sha);
 
 		case "pullRequest": {
-			const mergeBase = await getMergeBase(pi, target.baseBranch);
-			const basePrompt = mergeBase
-				? PULL_REQUEST_PROMPT
-						.replace(/{prNumber}/g, String(target.prNumber))
-						.replace(/{title}/g, target.title)
-						.replace(/{baseBranch}/g, target.baseBranch)
-						.replace(/{mergeBaseSha}/g, mergeBase)
-				: PULL_REQUEST_PROMPT_FALLBACK
-						.replace(/{prNumber}/g, String(target.prNumber))
-						.replace(/{title}/g, target.title)
-						.replace(/{baseBranch}/g, target.baseBranch);
-			return basePrompt;
+			const result = await pi.exec("git", ["merge-base", "HEAD", target.baseOid]);
+			const mergeBase = result.code === 0 && result.stdout.trim();
+			const template = mergeBase ? PULL_REQUEST_PROMPT.replace(/{mergeBaseSha}/g, mergeBase) : PULL_REQUEST_PROMPT_FALLBACK;
+			return template
+				.replace(/{url}/g, () => target.url)
+				.replace("{baseBranch}", () => target.baseBranch)
+				.replace("{title}", () => target.title);
 		}
 
 		case "folder":
@@ -614,18 +600,18 @@ export default function reviewExtension(pi: ExtensionAPI) {
 			return null;
 		}
 
-		const prNumber = parsePrReference(ref);
-		if (!prNumber) {
+		const reference = parsePrReference(ref);
+		if (!reference) {
 			ctx.ui.notify("Invalid PR reference. Enter a number or GitHub PR URL.", "error");
 			return null;
 		}
 
-		ctx.ui.notify(`Fetching PR #${prNumber} info...`, "info");
-		const prInfo = await getPrInfo(pi, prNumber);
+		ctx.ui.notify(`Fetching PR ${reference} info...`, "info");
+		const prInfo = await getPrInfo(pi, reference);
 
 		if (!prInfo) {
 			ctx.ui.notify(
-				`Could not fetch PR #${prNumber}. Make sure it exists and your GitHub auth has access (check with \`gh auth status\`).`,
+				`Could not fetch PR ${reference}. Make sure it exists and your GitHub auth has access (check with \`gh auth status\`).`,
 				"error",
 			);
 			return null;
@@ -637,19 +623,21 @@ export default function reviewExtension(pi: ExtensionAPI) {
 			return null;
 		}
 
-		ctx.ui.notify(`Checking out PR #${prNumber}...`, "info");
-		const checkoutResult = await checkoutPr(pi, prNumber);
+		ctx.ui.notify(`Checking out PR #${prInfo.prNumber}...`, "info");
+		const checkoutResult = await checkoutPr(pi, prInfo.url);
 
 		if (!checkoutResult.success) {
 			ctx.ui.notify(`Failed to checkout PR: ${checkoutResult.error}`, "error");
 			return null;
 		}
 
-		ctx.ui.notify(`Checked out PR #${prNumber} (${prInfo.headBranch})`, "info");
+		ctx.ui.notify(`Checked out PR #${prInfo.prNumber} (${prInfo.headBranch})`, "info");
 
 		return {
 			type: "pullRequest",
-			prNumber,
+			prNumber: prInfo.prNumber,
+			url: prInfo.url,
+			baseOid: prInfo.baseOid,
 			baseBranch: prInfo.baseBranch,
 			title: prInfo.title,
 		};
@@ -1292,6 +1280,9 @@ export default function reviewExtension(pi: ExtensionAPI) {
 			}
 
 			default:
+				if (parts.length === 1 && parsePrReference(parts[0])) {
+					return { target: { type: "pr", ref: parts[0] }, extraInstruction };
+				}
 				return { target: null, extraInstruction };
 		}
 	}
